@@ -11,11 +11,17 @@ SC-011); only ``ccost pricing refresh``, typed by the user, reaches out. Nothing
 user's sessions is transmitted — the request is a plain GET for a public rate table, carrying
 no session data of any kind.
 
+**What it derives.** A rate source publishes each model's per-token cache-read cost, so the
+per-model ``cache_read_multiplier`` (cache-read ÷ base input) is computed and written whenever
+it diverges from the family default — this is what lets a new 0.025x model like Fable 5.1 be
+priced correctly straight from the web, with no manual bump (docs/cost-model.md §1).
+
 **What it refuses to do.** Rate sources publish prices; they do not publish the *minimum
 cacheable prefix*. A refresh therefore preserves existing thresholds and leaves new models
 without one, so the loader raises rather than lane-classifying against an invented number.
 Guessing a threshold misprices small instruction files by ~10x in the direction that hides
-the error, which is the one mistake this tool cannot afford (docs/cost-model.md §2).
+the error, which is the one mistake this tool cannot afford (docs/cost-model.md §2). The
+*global* cache multipliers are likewise never overwritten from a source — only reported.
 """
 
 import json
@@ -66,6 +72,7 @@ class RefreshReport:
     unchanged: list[str] = field(default_factory=list)
     missing_from_source: list[str] = field(default_factory=list)
     needs_threshold: list[str] = field(default_factory=list)
+    read_overrides: list[str] = field(default_factory=list)
     multiplier_notes: list[str] = field(default_factory=list)
 
     @property
@@ -90,6 +97,11 @@ class RefreshReport:
             out.append(
                 f"NEEDS min_cacheable_tokens (fill in by hand; cannot be derived): "
                 f"{', '.join(sorted(self.needs_threshold))}"
+            )
+        if self.read_overrides:
+            out.append(
+                f"per-model cache_read_multiplier set from source (diverges from the "
+                f"family default): {', '.join(sorted(self.read_overrides))}"
             )
         out.extend(self.multiplier_notes)
         if not self.changed:
@@ -177,15 +189,18 @@ def build_table(
                 )
                 entry["input_usd_per_mtok"] = fetched.input_usd_per_mtok
                 entry["output_usd_per_mtok"] = fetched.output_usd_per_mtok
+            _apply_read_override(entry, model_id, fetched, current.cache.read, report)
         merged[model_id] = entry
 
     for model_id, fetched in sorted(rates.items()):
         if model_id in merged:
             continue
-        merged[model_id] = {
+        entry = {
             "input_usd_per_mtok": fetched.input_usd_per_mtok,
             "output_usd_per_mtok": fetched.output_usd_per_mtok,
         }
+        _apply_read_override(entry, model_id, fetched, current.cache.read, report)
+        merged[model_id] = entry
         report.added.append(model_id)
         report.needs_threshold.append(model_id)
 
@@ -267,21 +282,52 @@ def _anthropic_rates(source: dict[str, object]) -> dict[str, _FetchedRate]:
     return rates
 
 
-def _check_multipliers(rates: dict[str, _FetchedRate], current: Pricing) -> list[str]:
-    """Compare the source's implied cache multipliers against the configured ones.
+def _apply_read_override(
+    entry: dict[str, object],
+    model_id: str,
+    fetched: _FetchedRate,
+    global_read: Fraction,
+    report: RefreshReport,
+) -> None:
+    """Set a per-model ``cache_read_multiplier`` when the source's published cache-read rate
+    diverges from the family default.
 
-    Reported, never silently applied. The multipliers are a documented property of the API
-    (1.25x / 2x write, 0.1x read); if a rate source disagrees, that is a finding for a human,
-    not a number to overwrite the table with.
+    A rate source is authoritative for a *model-specific* read rate — Claude Fable 5.1 reads
+    at 0.025x, a quarter of the family 0.1x. That is the per-model published number a rate
+    table exists to carry, and the one thing that made Fable 5.1 need a manual bump. The
+    *global* default is protected separately and never overwritten from a source
+    (see ``_check_multipliers``). Every applied override is recorded so it is visible in the
+    refresh output, never silent (Principle X). When the source omits a read cost the model's
+    existing hand-set override, already copied onto ``entry``, is left untouched."""
+    implied = _implied_read_multiplier(fetched)
+    if implied is None or implied == global_read:
+        return
+    entry["cache_read_multiplier"] = float(implied)
+    report.read_overrides.append(f"{model_id}={_fraction_text(implied)}")
+
+
+def _implied_read_multiplier(fetched: _FetchedRate) -> Fraction | None:
+    """The cache-read rate as an exact multiple of the base input rate, from the source's own
+    per-token costs. ``None`` when the source omits a read cost or the base rate is zero."""
+    if fetched.cache_read_usd_per_mtok is None or fetched.input_usd_per_mtok == 0:
+        return None
+    return Fraction(Decimal(str(fetched.cache_read_usd_per_mtok))) / Fraction(
+        Decimal(str(fetched.input_usd_per_mtok))
+    )
+
+
+def _check_multipliers(rates: dict[str, _FetchedRate], current: Pricing) -> list[str]:
+    """Compare the source's implied cache *write* multiplier against the configured global.
+
+    Reported, never silently applied. The write multiplier is a documented, API-wide property
+    (1.25x / 2x); if a rate source disagrees, that is a finding for a human, not a number to
+    overwrite the global with. (The cache-*read* multiplier is per-model and applied by
+    ``_apply_read_override``; only the global write default is checked here.)
     """
     notes: list[str] = []
-    configured_read = Decimal(current.cache.read.numerator) / Decimal(
-        current.cache.read.denominator
-    )
     configured_write = Decimal(current.cache.write_5m.numerator) / Decimal(
         current.cache.write_5m.denominator
     )
-    read_mismatch: list[str] = []
     write_mismatch: list[str] = []
     for model_id, rate in sorted(rates.items()):
         if model_id not in current.models:
@@ -289,21 +335,12 @@ def _check_multipliers(rates: dict[str, _FetchedRate], current: Pricing) -> list
         base = Decimal(str(rate.input_usd_per_mtok))
         if base == 0:
             continue
-        if rate.cache_read_usd_per_mtok is not None:
-            implied = (Decimal(str(rate.cache_read_usd_per_mtok)) / base).quantize(Decimal("0.001"))
-            if implied != configured_read.quantize(Decimal("0.001")):
-                read_mismatch.append(f"{model_id}={implied}")
         if rate.cache_write_usd_per_mtok is not None:
             implied = (Decimal(str(rate.cache_write_usd_per_mtok)) / base).quantize(
                 Decimal("0.001")
             )
             if implied != configured_write.quantize(Decimal("0.001")):
                 write_mismatch.append(f"{model_id}={implied}")
-    if read_mismatch:
-        notes.append(
-            f"cache read multiplier: source implies {', '.join(read_mismatch)} vs configured "
-            f"{configured_read} — left unchanged; verify against the caching documentation"
-        )
     if write_mismatch:
         notes.append(
             f"cache write (5m) multiplier: source implies {', '.join(write_mismatch)} vs "

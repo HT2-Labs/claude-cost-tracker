@@ -9,6 +9,7 @@ network request, and nothing in the analysis path ever does.
 """
 
 import json
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -145,14 +146,49 @@ class TestBuildTable:
         with pytest.raises(RefreshError, match="refusing to overwrite"):
             build({"gpt-5": {"litellm_provider": "openai", "input_cost_per_token": 1e-06}})
 
-    def test_multiplier_divergence_is_reported_not_applied(self) -> None:
-        """The multipliers are a documented API property. A source that disagrees is a
-        finding for a human, not a number to silently overwrite the table with."""
+    def test_a_per_model_read_divergence_is_applied_from_the_source(self) -> None:
+        """A per-model published read rate IS the model's rate: the source is authoritative
+        for it, so a divergence from the family default is written as that model's
+        cache_read_multiplier and surfaced in the report. The GLOBAL default stays untouched
+        (only reported) — that is the API-wide invariant, checked separately."""
         payload = source_payload()
-        set_rate(payload, "claude-opus-5", "cache_read_input_token_cost", 1e-06)
+        set_rate(payload, "claude-opus-5", "cache_read_input_token_cost", 1e-06)  # 0.2x of 5e-06
         text, report = build(payload)
-        assert any("cache read multiplier" in note for note in report.multiplier_notes)
-        assert "read_multiplier = 0.1" in text
+        assert "claude-opus-5=0.2" in report.read_overrides
+        assert "cache_read_multiplier = 0.2" in text
+        assert "read_multiplier = 0.1" in text  # the global default is never overwritten
+
+    def test_a_matching_read_rate_writes_no_per_model_override(self, tmp_path: Path) -> None:
+        """opus-5's source read rate is exactly 0.1x — the family default — so no redundant
+        per-model override is applied for it or reported. (fable-5-1's hand-set override is
+        absent from this source and preserved untouched; that is a separate contract.)"""
+        text, report = build(source_payload())
+        assert not report.read_overrides
+        table = tmp_path / "pricing.toml"
+        table.write_text(text, encoding="utf-8")
+        refreshed = load_pricing(table)
+        assert refreshed.for_model("claude-opus-5").cache_read_multiplier is None
+        assert refreshed.cache_read_multiplier("claude-opus-5") == refreshed.cache.read
+
+    def test_a_new_divergent_model_is_priced_from_the_web(self, tmp_path: Path) -> None:
+        """The Fable-5.1 case, from the web: a new model whose published read rate is 0.025x
+        gets that multiplier without a manual edit — only its threshold still needs a human."""
+        payload = source_payload(
+            **{
+                "claude-fable-6": {
+                    "litellm_provider": "anthropic",
+                    "input_cost_per_token": 1e-05,
+                    "output_cost_per_token": 5e-05,
+                    "cache_read_input_token_cost": 2.5e-07,  # 0.025x of 1e-05
+                }
+            }
+        )
+        text, report = build(payload)
+        assert "claude-fable-6" in report.added
+        assert "claude-fable-6=0.025" in report.read_overrides
+        table = tmp_path / "pricing.toml"
+        table.write_text(text, encoding="utf-8")
+        assert load_pricing(table).cache_read_multiplier("claude-fable-6") == Fraction(1, 40)
 
     def test_the_written_table_records_where_the_rates_came_from(self) -> None:
         text, _ = build(source_payload(), today="2026-09-01")

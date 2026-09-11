@@ -51,7 +51,10 @@ Two consequences that are easy to get wrong:
 - **The read multiplier is a family default, not a law.** Claude Fable 5.1 publishes cache reads
   at $0.25/MTok on a $10 base — 0.025×. A model row may carry its own `cache_read_multiplier`
   in `pricing.toml`; absent one, the global `[cache].read_multiplier` applies. Pricing a 0.025×
-  model at 0.1× overstates its largest component fourfold.
+  model at 0.1× overstates its largest component fourfold. `ccost pricing refresh` derives this
+  per-model override from the source's published cache-read cost, so a new divergent model is
+  priced correctly from the web without a manual edit; the *global* multipliers are never
+  overwritten from a source, only reported.
 - **`input_tokens` is the uncached remainder, not the prompt size.** Conversation size is
   `input + cache_creation + cache_read`. A session showing 4K `input_tokens` after hours of work
   is not a small session.
